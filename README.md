@@ -5,12 +5,15 @@ Sets up a freshly installed NixOS machine from your private flake repo.
 ## Run it
 
 1. Install NixOS normally, reboot, log in, connect to the network.
-2. Get the script onto the machine (USB stick, or download it from OpenCloud
-   in the browser), then:
+2. Download and run the script:
 
    ```sh
+   curl -LO https://raw.githubusercontent.com/MadHatter756/Nixos-PostInstallScript/main/nixos-bootstrap.sh
    sudo bash nixos-bootstrap.sh
    ```
+
+   (`curl` is on a default NixOS install. Without it:
+   `nix-shell -p curl --run "curl -LO <url above>"`.)
 
    It asks for anything missing. Or pass everything up front:
 
