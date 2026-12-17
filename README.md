@@ -26,8 +26,8 @@ Sets up a freshly installed NixOS machine from your private flake repo.
 - `--auth ssh` (default, recommended): the script creates
   `/root/.ssh/nixos-config_ed25519`, prints the public key and a link to
   `https://github.com/<you>/<repo>/settings/keys/new`. Paste it there as a
-  Deploy key, press Enter, and it checks that GitHub accepts it. Read-only is
-  enough; tick "Allow write access" only if you will push from that machine.
+  Deploy key, tick "Allow write access" (needed to push), press Enter, and it
+  checks that GitHub accepts it.
   GitHub's host key is pinned in the script, so the first connection is verified.
 - `--auth gh`: runs `gh auth login` with a one-time code you approve at
   github.com/login/device (phone works), then clones over HTTPS. This logs root
@@ -45,6 +45,24 @@ No token is stored in the script.
 - Runs `nixos-rebuild switch --flake /etc/nixos#<Host>` (`--boot` to use `boot` instead).
 - Offers to set a password for the host's user (rusty, iguazu, michigan), since
   users created by the flake have none unless the config sets one.
+- Hands `/etc/nixos` to that user, so you never need sudo for git there:
+  - makes them the owner of every file in it,
+  - copies the deploy key to `~/.ssh/nixos-config_ed25519` (or the `gh` login
+    to `~/.config/gh`) and points the repo's own `.git/config` at it, so
+    nothing in a home-manager managed `~/.ssh/config` or git config is touched,
+  - asks for a name and email for commits (saved for this repo only),
+  - tells root's git that the user-owned repo is fine, so `sudo nixos-rebuild` still works.
+
+## Day to day, after bootstrapping
+
+```sh
+cd /etc/nixos
+git pull                                  # no sudo
+git commit -am "Change something" && git push
+sudo nixos-rebuild switch --flake /etc/nixos#Vespers   # only this needs sudo
+```
+
+With `--auth gh`, add `pkgs.gh` to the host's config so git can use the login.
 
 ## New host
 

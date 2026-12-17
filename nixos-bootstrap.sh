@@ -19,6 +19,9 @@
 #      (Optional) creates a brand new ./<Host>/ folder if the host is new.
 #   6. Runs: nixos-rebuild switch --flake /etc/nixos#<Host>
 #   7. (Optional) sets a login password for the host's user.
+#   8. Hands /etc/nixos to your user: makes them the owner and gives them the
+#      GitHub access, so `git pull` / `git push` there work without sudo.
+#      (nixos-rebuild itself still needs sudo.)
 #
 # Usage (as root):
 #   sudo bash nixos-bootstrap.sh
@@ -43,6 +46,7 @@ set -euo pipefail
 CONFIG_DIR="/etc/nixos"
 BACKUP_DIR="/etc/nixos.bak-$(date +%Y%m%d-%H%M%S)"
 SSH_KEY="/root/.ssh/nixos-config_ed25519"
+SSH_KNOWN_HOSTS="/root/.ssh/known_hosts_github"
 
 # GitHub's published SSH host key (docs.github.com, "GitHub's SSH key
 # fingerprints"). Pinned here so the first connection can't be spoofed.
@@ -178,11 +182,8 @@ setup_ssh_auth() {
   mkdir -p /root/.ssh
   chmod 700 /root/.ssh
 
-  # Trust GitHub's real host key, and nothing else under that name.
-  touch /root/.ssh/known_hosts
-  if ! grep -qF "$GITHUB_HOST_KEY" /root/.ssh/known_hosts; then
-    echo "$GITHUB_HOST_KEY" >> /root/.ssh/known_hosts
-  fi
+  # Trust GitHub's real host key, kept in a file of its own.
+  echo "$GITHUB_HOST_KEY" > "$SSH_KNOWN_HOSTS"
 
   if [[ -f "$SSH_KEY" ]]; then
     info "Reusing existing key $SSH_KEY"
@@ -192,23 +193,14 @@ setup_ssh_auth() {
     info "Created $SSH_KEY"
   fi
 
-  # Make git (and nix, which also uses ssh) pick this key for github.com.
-  if ! grep -q "IdentityFile $SSH_KEY" /root/.ssh/config 2>/dev/null; then
-    cat >> /root/.ssh/config <<EOF
-
-# Added by nixos-bootstrap.sh
-Host github.com
-  User git
-  IdentityFile $SSH_KEY
-  IdentitiesOnly yes
-EOF
-    chmod 600 /root/.ssh/config
-  fi
+  # Tell git to use exactly this key and host key. Nothing is written to
+  # ~/.ssh/config, so a home-manager managed ssh config is never touched.
+  export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$SSH_KNOWN_HOSTS"
 
   echo
   info "Add this public key to the repository:"
   info "  https://github.com/$REPO_SLUG/settings/keys/new"
-  info "  Title: $(hostname)   (tick 'Allow write access' only if you will push from here)"
+  info "  Title: $(hostname)   (tick 'Allow write access' so you can push from here)"
   echo
   echo "    $(cat "$SSH_KEY.pub")"
   echo
@@ -218,7 +210,7 @@ EOF
     [[ "$reply" == "q" ]] && die "Stopped by user."
 
     # `ssh -T git@github.com` exits 1 even on success, so check the text.
-    ssh_output="$(ssh -T -o BatchMode=yes git@github.com 2>&1 || true)"
+    ssh_output="$($GIT_SSH_COMMAND -T -o BatchMode=yes git@github.com 2>&1 || true)"
     if [[ "$ssh_output" == *"successfully authenticated"* ]]; then
       info "GitHub accepted the key."
       break
@@ -455,6 +447,73 @@ if [[ -n "$user_name" ]]; then
 fi
 
 
+# ── STEP 8: HAND THE REPO TO YOUR USER ───────────────────────────────────
+
+hand_over_repo() {
+  local owner="$1"
+  local home group
+  home="$(getent passwd "$owner" | cut -d: -f6)"
+  group="$(id -gn "$owner")"
+
+  # 1. GitHub access for the user, stored in the repo's own .git/config so
+  #    it applies to /etc/nixos only and doesn't clash with home-manager.
+  if [[ "$AUTH" == "ssh" ]]; then
+    install -d -m 700 -o "$owner" -g "$group" "$home/.ssh"
+    install -m 600 -o "$owner" -g "$group" "$SSH_KEY"         "$home/.ssh/nixos-config_ed25519"
+    install -m 644 -o "$owner" -g "$group" "$SSH_KEY.pub"     "$home/.ssh/nixos-config_ed25519.pub"
+    install -m 644 -o "$owner" -g "$group" "$SSH_KNOWN_HOSTS" "$home/.ssh/known_hosts_github"
+    git -C "$CONFIG_DIR" config core.sshCommand \
+      "ssh -i $home/.ssh/nixos-config_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$home/.ssh/known_hosts_github"
+    info "Deploy key copied to $home/.ssh/nixos-config_ed25519"
+    info "Pushing needs 'Allow write access' on the deploy key (editable on GitHub later)."
+  else
+    if [[ -d /root/.config/gh && ! -e "$home/.config/gh" ]]; then
+      install -d -o "$owner" -g "$group" "$home/.config"
+      cp -R /root/.config/gh "$home/.config/gh"
+      chown -R "$owner:$group" "$home/.config/gh"
+      info "GitHub login copied to $home/.config/gh"
+    fi
+    git -C "$CONFIG_DIR" config --replace-all \
+      credential.https://github.com.helper '!gh auth git-credential'
+    if [[ ! -x "/etc/profiles/per-user/$owner/bin/gh" && ! -x /run/current-system/sw/bin/gh ]]; then
+      warn "gh is not installed in $HOST's config. Add pkgs.gh to it, or pull/push will ask for a password."
+    fi
+  fi
+
+  # 2. Name and email for your commits (only for this repo).
+  local git_name git_email
+  git_name="$(ask "Name for git commits (blank to skip)" "")"
+  [[ -n "$git_name" ]] && git -C "$CONFIG_DIR" config user.name "$git_name"
+  git_email="$(ask "Email for git commits (blank to skip)" "")"
+  [[ -n "$git_email" ]] && git -C "$CONFIG_DIR" config user.email "$git_email"
+
+  # 3. Make the user the owner of every file in /etc/nixos.
+  chown -R "$owner:$group" "$CONFIG_DIR"
+  info "$CONFIG_DIR now belongs to $owner:$group"
+
+  # 4. Root still reads the repo (sudo nixos-rebuild, re-runs of this
+  #    script); tell root's git that a repo owned by someone else is fine.
+  local safe_dirs
+  safe_dirs="$(git config --global --get-all safe.directory 2>/dev/null || true)"
+  if ! grep -qxF "$CONFIG_DIR" <<< "$safe_dirs"; then
+    git config --global --add safe.directory "$CONFIG_DIR"
+  fi
+}
+
+say "Hand $CONFIG_DIR to your user"
+
+owner="$(ask "Which user should own $CONFIG_DIR and pull/push? (blank to keep root)" "${user_name:-${HOST_USERS[$HOST]:-}}")"
+OWNER=""
+if [[ -n "$owner" ]]; then
+  if id "$owner" >/dev/null 2>&1; then
+    hand_over_repo "$owner"
+    OWNER="$owner"
+  else
+    warn "User '$owner' does not exist; $CONFIG_DIR stays owned by root."
+  fi
+fi
+
+
 # ── DONE ─────────────────────────────────────────────────────────────────
 
 say "Done"
@@ -462,6 +521,13 @@ info "Flake:   $CONFIG_DIR   (host $HOST)"
 [[ -n "$GENERATED_DIR" ]] && info "Backup:  $GENERATED_DIR"
 info "Changes not committed yet:"
 git -C "$CONFIG_DIR" status --short | sed 's/^/      /'
-info "Commit them when ready:  cd $CONFIG_DIR && git commit -m 'Add $HOST hardware config'"
+if [[ -n "$OWNER" ]]; then
+  info "As $OWNER, no sudo needed:"
+  info "  cd $CONFIG_DIR && git commit -m 'Add $HOST hardware config' && git push"
+  info "  cd $CONFIG_DIR && git pull"
+else
+  info "Commit them when ready:  cd $CONFIG_DIR && sudo git commit -m 'Add $HOST hardware config'"
+fi
+info "Rebuild after changes:   sudo nixos-rebuild switch --flake $CONFIG_DIR#$HOST"
 [[ "$REBUILD_ACTION" == "boot" ]] && info "Reboot to start the new system."
 exit 0
